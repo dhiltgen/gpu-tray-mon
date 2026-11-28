@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"image/color"
 	"os"
+	"path/filepath"
+	"runtime/debug"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -51,6 +53,25 @@ func iconGUID(metric, stableID string) windows.GUID {
 		Data3: binary.BigEndian.Uint16(d[6:8]),
 		Data4: [8]byte(d[8:16]),
 	}
+}
+
+// logf appends a line to %APPDATA%\gpu-tray-mon\gpu-tray-mon.log. Best-effort:
+// failures to write are ignored (the GUI build has no console to print to).
+func logf(format string, args ...any) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return
+	}
+	dir = filepath.Join(dir, "gpu-tray-mon")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "gpu-tray-mon.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, time.Now().Format("15:04:05.000 ")+format+"\n", args...)
 }
 
 func main() {
@@ -239,6 +260,10 @@ func runTray(interval time.Duration, palette []color.RGBA) {
 		runErrorTray(t, "No GPU detected")
 		return
 	}
+	logf("started: %d adapter(s)", len(adapters))
+	for _, a := range adapters {
+		logf("  %s stable_id=%s name=%q", a.LUID, a.StableID, a.Name)
+	}
 
 	c, err := pdh.NewCollector()
 	if err != nil {
@@ -315,18 +340,32 @@ func runTray(interval time.Duration, palette []color.RGBA) {
 	}
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logf("sampler panic: %v\n%s", r, debug.Stack())
+			}
+		}()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		lastHB := time.Now()
 		for range ticker.C {
 			if atomic.LoadInt32(&paused) != 0 {
 				continue
 			}
 			stats, err := c.Sample()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "sample: %v\n", err)
+				logf("sample: %v", err)
 				continue
 			}
 			by := statsByLUID(stats)
+			if time.Since(lastHB) >= time.Minute {
+				for _, a := range adapters {
+					if s, ok := by[a.LUID]; ok {
+						logf("heartbeat: %s util=%.0f%% ded=%s shared=%s", a.LUID, s.Utilization, bytes(s.DedicatedBytes), bytes(s.SharedBytes))
+					}
+				}
+				lastHB = time.Now()
+			}
 			for i, a := range adapters {
 				s, ok := by[a.LUID]
 				if !ok {
@@ -339,7 +378,7 @@ func runTray(interval time.Duration, palette []color.RGBA) {
 				utilBuf[i][len(utilBuf[i])-1] = util
 				if err := t.SetIcon(utilUID[i], tray.RenderSparkline(utilBuf[i], col, w, h),
 					fmt.Sprintf("%s: %.0f%%", name(i), s.Utilization)); err != nil {
-					fmt.Fprintf(os.Stderr, "set util icon: %v\n", err)
+					logf("set util icon: %v", err)
 				}
 
 				imgM := tray.RenderMemoryBar(frac(s.DedicatedBytes, a.DedicatedTotalBytes),
@@ -347,8 +386,17 @@ func runTray(interval time.Duration, palette []color.RGBA) {
 				tipM := fmt.Sprintf("%s: VRAM %s/%s ded, %s shared",
 					name(i), bytes(s.DedicatedBytes), bytes(a.DedicatedTotalBytes), bytes(s.SharedBytes))
 				if err := t.SetIcon(memUID[i], imgM, tipM); err != nil {
-					fmt.Fprintf(os.Stderr, "set mem icon: %v\n", err)
+					logf("set mem icon: %v", err)
 				}
+			}
+		}
+	}()
+
+	go func() {
+		for {
+			time.Sleep(30 * time.Second)
+			if !t.Responsive(2000) {
+				logf("watchdog: message loop unresponsive")
 			}
 		}
 	}()
@@ -359,6 +407,7 @@ func runTray(interval time.Duration, palette []color.RGBA) {
 // runErrorTray shows a single red "X" icon with the given tooltip and a Quit
 // menu, used when no GPU is detected or metrics can't be read.
 func runErrorTray(t *tray.Tray, tip string) {
+	logf("error tray: %s", tip)
 	const uID = 1
 	guid := iconGUID("error", "no-gpu")
 	if err := t.AddIcon(uID, guid); err != nil {

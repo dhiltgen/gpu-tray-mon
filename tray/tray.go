@@ -67,6 +67,9 @@ const (
 	tpmReturnCmd   = 0x0100
 )
 
+// SendMessageTimeout flags.
+const smtoAbortIfHung = 0x0002
+
 var (
 	libuser32   = windows.NewLazySystemDLL("user32.dll")
 	libgdi32    = windows.NewLazySystemDLL("gdi32.dll")
@@ -84,6 +87,7 @@ var (
 	procPostMessage           = libuser32.NewProc("PostMessageW")
 	procShellNotifyIcon       = libshell32.NewProc("Shell_NotifyIconW")
 	procCreateIconIndirect    = libuser32.NewProc("CreateIconIndirect")
+	procDestroyIcon           = libuser32.NewProc("DestroyIcon")
 	procCreateDIBSection      = libgdi32.NewProc("CreateDIBSection")
 	procCreateBitmap          = libgdi32.NewProc("CreateBitmap")
 	procDeleteObject          = libgdi32.NewProc("DeleteObject")
@@ -97,6 +101,7 @@ var (
 	procSetForegroundWindow   = libuser32.NewProc("SetForegroundWindow")
 	procGetSystemMetrics      = libuser32.NewProc("GetSystemMetrics")
 	procRegisterWindowMessage = libuser32.NewProc("RegisterWindowMessageW")
+	procSendMessageTimeout    = libuser32.NewProc("SendMessageTimeoutW")
 )
 
 type wndClassExW struct {
@@ -328,7 +333,7 @@ func (t *Tray) AddIcon(uID uint32, guid windows.GUID) error {
 	}
 	setTip(&nid.szTip, "gpu-tray-mon")
 	if r, _, _ := procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); r == 0 {
-		procDeleteObject.Call(uintptr(hicon))
+		procDestroyIcon.Call(uintptr(hicon))
 		return fmt.Errorf("Shell_NotifyIcon(NIM_ADD) failed")
 	}
 	ver := notifyIconData{
@@ -356,7 +361,7 @@ func (t *Tray) SetIcon(uID uint32, img *image.RGBA, tip string) error {
 	e := t.icons[uID]
 	t.mu.Unlock()
 	if e == nil {
-		procDeleteObject.Call(uintptr(hicon))
+		procDestroyIcon.Call(uintptr(hicon))
 		return fmt.Errorf("no icon %d", uID)
 	}
 
@@ -370,8 +375,31 @@ func (t *Tray) SetIcon(uID uint32, img *image.RGBA, tip string) error {
 	}
 	setTip(&nid.szTip, tip)
 	if r, _, _ := procShellNotifyIcon.Call(nimModify, uintptr(unsafe.Pointer(&nid))); r == 0 {
-		procDeleteObject.Call(uintptr(hicon))
-		return fmt.Errorf("Shell_NotifyIcon(NIM_MODIFY) failed")
+		// The icon may have been lost (e.g. Explorer restarted without
+		// delivering TaskbarCreated). Re-add it with the current bitmap + tip,
+		// then fall through to store the new icon.
+		add := notifyIconData{
+			cbSize:           uint32(unsafe.Sizeof(notifyIconData{})),
+			hWnd:             t.hwnd,
+			uID:              uID,
+			uFlags:           nifMessage | nifIcon | nifTip | nifGuid | nifShowtip,
+			uCallbackMessage: t.callback,
+			hIcon:            hicon,
+			guidItem:         e.guid,
+		}
+		setTip(&add.szTip, tip)
+		if r2, _, _ := procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&add))); r2 == 0 {
+			procDestroyIcon.Call(uintptr(hicon))
+			return fmt.Errorf("Shell_NotifyIcon(NIM_MODIFY) and NIM_ADD failed")
+		}
+		ver := notifyIconData{
+			cbSize:          uint32(unsafe.Sizeof(notifyIconData{})),
+			hWnd:            t.hwnd,
+			uID:             uID,
+			guidItem:        e.guid,
+			uTimeoutVersion: notifyIconVersion4,
+		}
+		procShellNotifyIcon.Call(nimSetVersion, uintptr(unsafe.Pointer(&ver)))
 	}
 
 	t.mu.Lock()
@@ -380,7 +408,7 @@ func (t *Tray) SetIcon(uID uint32, img *image.RGBA, tip string) error {
 	e.tip = tip
 	t.mu.Unlock()
 	if old != 0 {
-		procDeleteObject.Call(uintptr(old))
+		procDestroyIcon.Call(uintptr(old))
 	}
 	return nil
 }
@@ -403,7 +431,7 @@ func (t *Tray) RemoveIcon(uID uint32) error {
 	}
 	r, _, _ := procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 	if e.hicon != 0 {
-		procDeleteObject.Call(uintptr(e.hicon))
+		procDestroyIcon.Call(uintptr(e.hicon))
 	}
 	if r == 0 {
 		return fmt.Errorf("Shell_NotifyIcon(NIM_DELETE) failed")
@@ -464,6 +492,19 @@ func (t *Tray) Run() {
 // Stop asks the message loop to shut down.
 func (t *Tray) Stop() {
 	procPostMessage.Call(uintptr(t.hwnd), wmClose, 0, 0)
+}
+
+// Responsive reports whether the message loop is pumping messages, by sending
+// a WM_NULL with SendMessageTimeout. It is used by the watchdog to detect a
+// wedged window.
+func (t *Tray) Responsive(timeoutMs uint32) bool {
+	r, _, _ := procSendMessageTimeout.Call(uintptr(t.hwnd), wmNull, 0, 0, smtoAbortIfHung, uintptr(timeoutMs), 0)
+	if r != 0 {
+		return true
+	}
+	// WM_NULL is processed with a 0 result, so a 0 return can mean either
+	// "processed" or "timed out". Distinguish via the last error.
+	return windows.GetLastError() != windows.ERROR_TIMEOUT
 }
 
 // IconSize returns the DPI-scaled system-tray icon size in pixels, so icons

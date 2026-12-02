@@ -2,6 +2,11 @@
 
 A tiny Windows system-tray GPU monitor, written in pure Go (no CGO).
 
+![gpu-tray-mon tray icons](example.png)
+
+*Tray icons for a single GPU: a dedicated/shared memory bar (left) and a
+utilization sparkline (right), on the Windows taskbar.*
+
 For each GPU adapter it shows discrete tray icons:
 
 - **utilization** - a sparkline chart, like Task Manager's GPU graph
